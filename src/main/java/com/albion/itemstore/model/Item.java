@@ -2,12 +2,14 @@ package com.albion.itemstore.model;
 
 import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
+import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
 import java.time.LocalDateTime;
 
 @Entity
+@Builder
 @Table(name = "items", indexes = {
         @Index(name = "idx_items_unique_name", columnList = "uniqueName", unique = true)
 })

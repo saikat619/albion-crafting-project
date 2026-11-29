@@ -5,65 +5,41 @@ import com.albion.itemstore.model.Item;
 import com.albion.itemstore.model.ItemPrice;
 import com.albion.itemstore.repository.ItemPriceRepository;
 import com.albion.itemstore.repository.ItemRepository;
+import com.albion.itemstore.service.config.ApiProperties;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.util.CollectionUtils;
 
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 @Slf4j
 @Service
+@RequiredArgsConstructor
 public class ItemSyncService {
 
     private final AlbionApiService albionApiService;
     private final ItemRepository itemRepository;
     private final ItemPriceRepository itemPriceRepository;
-
-    @Value("${albion.sync.cities}")
-    private String citiesConfig;
-
-    @Value("${albion.sync.qualities}")
-    private String qualitiesConfig;
-
-    @Value("${albion.sync.batch-size:150}")
-    private int batchSize;
-
-    public ItemSyncService(AlbionApiService albionApiService,
-                            ItemRepository itemRepository,
-                            ItemPriceRepository itemPriceRepository) {
-        this.albionApiService = albionApiService;
-        this.itemRepository = itemRepository;
-        this.itemPriceRepository = itemPriceRepository;
-    }
+    private final ApiProperties properties;
+    private final ItemCatalogMapper itemCatalogMapper;
+    private final ItemPriceMapper itemPriceMapper;
 
     /**
      * Pulls the full item catalog and upserts it into MySQL.
      * Scheduled to run rarely since the catalog barely changes between game patches.
      */
-    @Scheduled(cron = "${albion.sync.items-cron:0 0 3 * * *}")
+    @Scheduled(cron = "#{@apiProperties.itemsCron}")
     public int syncItemCatalog() {
         List<Item> fetched = albionApiService.fetchItemCatalog();
         int upserted = 0;
 
         for (Item incoming : fetched) {
-            itemRepository.findByUniqueName(incoming.getUniqueName())
-                    .ifPresentOrElse(existing -> {
-                        existing.setDisplayName(incoming.getDisplayName());
-                        existing.setTier(incoming.getTier());
-                        existing.setEnchantment(incoming.getEnchantment());
-                        existing.setCategory(incoming.getCategory());
-                        existing.setSubCategory(incoming.getSubCategory());
-                        existing.setIconUrl(incoming.getIconUrl());
-                        existing.setLastUpdated(LocalDateTime.now());
-                        itemRepository.save(existing);
-                    }, () -> itemRepository.save(incoming));
+            upsertItem(incoming);
             upserted++;
         }
 
@@ -76,7 +52,7 @@ public class ItemSyncService {
      * requests so the URL doesn't get too long, and stores a snapshot row
      * per (item, city, quality) combination.
      */
-    @Scheduled(cron = "${albion.sync.prices-cron:0 */30 * * * *}")
+    @Scheduled(cron = "#{@apiProperties.pricesCron}")
     public int syncAllPrices() {
         List<String> allItemNames = itemRepository.findAll().stream()
                 .map(Item::getUniqueName)
@@ -91,74 +67,83 @@ public class ItemSyncService {
             return 0;
         }
 
-        List<String> cities = Arrays.asList(citiesConfig.split(","));
-        List<Integer> qualities = Arrays.stream(qualitiesConfig.split(","))
-                .map(String::trim)
-                .map(Integer::parseInt)
-                .toList();
-
-        int totalSaved = 0;
-        for (int i = 0; i < itemUniqueNames.size(); i += batchSize) {
-            List<String> batch = itemUniqueNames.subList(i, Math.min(i + batchSize, itemUniqueNames.size()));
-            try {
-                List<AlbionPriceResponse> prices = albionApiService.fetchPrices(batch, cities, qualities);
-                totalSaved += saveSnapshots(prices);
-            } catch (Exception e) {
-                log.error("Failed to fetch/save price batch starting at index {}: {}", i, e.getMessage());
-            }
-        }
+        List<String> cities = parseConfiguredCities();
+        List<Integer> qualities = parseConfiguredQualities();
+        int totalSaved = syncPriceBatches(itemUniqueNames, cities, qualities);
 
         log.info("Price sync complete: {} price snapshots saved", totalSaved);
         return totalSaved;
     }
 
-    private int saveSnapshots(List<AlbionPriceResponse> prices) {
-        List<ItemPrice> toSave = new ArrayList<>();
-        LocalDateTime now = LocalDateTime.now();
+    private void upsertItem(Item incoming) {
+        itemRepository.findByUniqueName(incoming.getUniqueName())
+                .ifPresentOrElse(existing -> updateExistingItem(existing, incoming),
+                        () -> itemRepository.save(incoming));
+    }
 
-        for (AlbionPriceResponse p : prices) {
-            // The AODP API returns rows even when a city/item pair has no listings
-            // (all zeros) — skip those so we don't fill the table with noise.
-            if (isEmptySnapshot(p)) {
-                continue;
-            }
+    private void updateExistingItem(Item existing, Item incoming) {
+        itemCatalogMapper.updateItem(existing, incoming);
+        itemRepository.save(existing);
+    }
 
-            ItemPrice price = new ItemPrice();
-            price.setItemUniqueName(p.getItemId());
-            price.setCity(p.getCity());
-            price.setQuality(p.getQuality());
-            price.setSellPriceMin(p.getSellPriceMin());
-            price.setSellPriceMinDate(parseDate(p.getSellPriceMinDate()));
-            price.setSellPriceMax(p.getSellPriceMax());
-            price.setSellPriceMaxDate(parseDate(p.getSellPriceMaxDate()));
-            price.setBuyPriceMin(p.getBuyPriceMin());
-            price.setBuyPriceMinDate(parseDate(p.getBuyPriceMinDate()));
-            price.setBuyPriceMax(p.getBuyPriceMax());
-            price.setBuyPriceMaxDate(parseDate(p.getBuyPriceMaxDate()));
-            price.setFetchedAt(now);
+    private List<String> parseConfiguredCities() {
+        return Arrays.asList(properties.getCitiesConfig().split(","));
+    }
 
-            toSave.add(price);
+    private List<Integer> parseConfiguredQualities() {
+        return Arrays.stream(properties.getQualitiesConfig().split(","))
+                .map(String::trim)
+                .map(Integer::parseInt)
+                .toList();
+    }
+
+    private int syncPriceBatches(List<String> itemUniqueNames, List<String> cities, List<Integer> qualities) {
+        int totalSaved = 0;
+        int batchSize = properties.getBatchSize();
+
+        for (int i = 0; i < itemUniqueNames.size(); i += batchSize) {
+            List<String> batch = itemUniqueNames.subList(i, Math.min(i + batchSize, itemUniqueNames.size()));
+            totalSaved += syncPriceBatch(batch, cities, qualities, i);
         }
 
+        return totalSaved;
+    }
+
+    private int syncPriceBatch(List<String> batch, List<String> cities, List<Integer> qualities, int offset) {
+        try {
+            List<AlbionPriceResponse> prices = albionApiService.fetchPrices(batch, cities, qualities);
+            return saveSnapshots(prices);
+        } catch (Exception e) {
+            log.error("Failed to fetch/save price batch starting at index {}: {}", offset, e.getMessage());
+            return 0;
+        }
+    }
+
+    private int saveSnapshots(List<AlbionPriceResponse> prices) {
+        List<ItemPrice> toSave = mapPriceSnapshots(prices);
         itemPriceRepository.saveAll(toSave);
         return toSave.size();
     }
 
-    private boolean isEmptySnapshot(AlbionPriceResponse p) {
-        return (p.getSellPriceMin() == null || p.getSellPriceMin() == 0)
-                && (p.getSellPriceMax() == null || p.getSellPriceMax() == 0)
-                && (p.getBuyPriceMin() == null || p.getBuyPriceMin() == 0)
-                && (p.getBuyPriceMax() == null || p.getBuyPriceMax() == 0);
+    private List<ItemPrice> mapPriceSnapshots(List<AlbionPriceResponse> prices) {
+        List<ItemPrice> snapshots = new ArrayList<>();
+        LocalDateTime fetchedAt = LocalDateTime.now();
+
+        for (AlbionPriceResponse price : prices) {
+            // Rows with no market listings contain only null or zero prices.
+            if (isEmptySnapshot(price)) {
+                continue;
+            }
+            snapshots.add(itemPriceMapper.toItemPrice(price, fetchedAt));
+        }
+
+        return snapshots;
     }
 
-    private LocalDateTime parseDate(String raw) {
-        if (raw == null || raw.isBlank()) {
-            return null;
-        }
-        try {
-            return LocalDateTime.parse(raw, DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"));
-        } catch (DateTimeParseException e) {
-            return null;
-        }
+    private boolean isEmptySnapshot(AlbionPriceResponse price) {
+        return (price.getSellPriceMin() == null || price.getSellPriceMin() == 0)
+                && (price.getSellPriceMax() == null || price.getSellPriceMax() == 0)
+                && (price.getBuyPriceMin() == null || price.getBuyPriceMin() == 0)
+                && (price.getBuyPriceMax() == null || price.getBuyPriceMax() == 0);
     }
 }
